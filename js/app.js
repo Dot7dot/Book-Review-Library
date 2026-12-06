@@ -1,19 +1,26 @@
-import * as db from './db.js?v=2';
-import { readFiles, processImage, photoBlob, bufferToDataURL, dataURLToBuffer } from './image.js?v=2';
+import * as db from './db.js?v=3';
+import { readFiles, processImage, photoBlob, bufferToDataURL, dataURLToBuffer } from './image.js?v=3';
 import {
-  icons, esc, el, COLORS, colorHex, textOn,
+  icons, esc, el, COLORS, colorHex, textOn, isLight,
   openSheet, confirmSheet, menuSheet, toast, formatDate, formatDateTime,
-} from './ui.js?v=2';
+} from './ui.js?v=3';
 
 const $header = document.getElementById('topbar');
 const $main = document.getElementById('main');
 const $fab = document.getElementById('fab');
+const $wash = document.getElementById('wash');
+
+const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
 /* ---------- 路由 ---------- */
 
 const routeStack = [];
 let currentView = null; // { cleanup?: () => Promise|void }
 let renderToken = 0;
+let navHint = null; // goUp 觸發的導覽一律視為「返回」
+let activeTransition = null;
+let shownPath = null;
+const scrollMemo = new Map(); // 各頁離開時的捲動位置，返回時還原
 
 function parseRoute() {
   const hash = location.hash.replace(/^#/, '') || '/';
@@ -29,6 +36,7 @@ function go(path) {
 
 // 返回上一層：如果上一頁就是父層就用瀏覽器返回，避免歷史紀錄越疊越多
 function goUp(parentPath) {
+  navHint = 'back';
   if (routeStack.length > 1 && routeStack[routeStack.length - 2] === parentPath) {
     history.back();
   } else {
@@ -40,42 +48,120 @@ function goUp(parentPath) {
 async function router() {
   const route = parseRoute();
   const n = routeStack.length;
-  if (n > 1 && routeStack[n - 2] === route.path) routeStack.pop();
-  else if (routeStack[n - 1] !== route.path) routeStack.push(route.path);
+  let dir = 'none';
+  if (n > 1 && routeStack[n - 2] === route.path) { routeStack.pop(); dir = 'back'; }
+  else if (routeStack[n - 1] !== route.path) { routeStack.push(route.path); if (n) dir = 'forward'; }
+  if (navHint) { dir = navHint; navHint = null; }
+  if (shownPath) scrollMemo.set(shownPath, window.scrollY);
 
   const token = ++renderToken;
-  if (currentView?.cleanup) await currentView.cleanup();
-  currentView = null;
-  if (token !== renderToken) return;
+  const update = async () => {
+    if (currentView?.cleanup) await currentView.cleanup();
+    currentView = null;
+    if (token !== renderToken) return;
 
-  try {
-    if (route.name === 'shelf') currentView = await renderShelf(route.id, token);
-    else if (route.name === 'book') currentView = await renderBook(route.id, token);
-    else currentView = await renderHome(token);
-  } catch (err) {
-    console.error(err);
-    toast('發生錯誤：' + err.message);
+    $main.dataset.dir = dir;
+    try {
+      if (route.name === 'shelf') currentView = await renderShelf(route.id, token);
+      else if (route.name === 'book') currentView = await renderBook(route.id, token);
+      else currentView = await renderHome(token);
+    } catch (err) {
+      console.error(err);
+      toast('發生錯誤：' + err.message);
+    }
+    shownPath = route.path;
+    window.scrollTo(0, dir === 'back' ? scrollMemo.get(route.path) || 0 : 0);
+    syncScroll();
+  };
+
+  // 頁面轉場：支援 View Transitions 就用它，否則用簡單的淡入滑動
+  const animate = dir !== 'none' && !reduceMotion.matches;
+  if (animate && document.startViewTransition) {
+    const root = document.documentElement;
+    root.dataset.nav = dir;
+    const vt = document.startViewTransition(update);
+    activeTransition = vt;
+    vt.finished.catch(() => {}).finally(() => {
+      if (activeTransition === vt) { activeTransition = null; delete root.dataset.nav; }
+    });
+    await vt.updateCallbackDone.catch(() => {});
+  } else {
+    await update();
+    if (animate && token === renderToken) playEnter(dir);
   }
-  window.scrollTo(0, 0);
+}
+
+function playEnter(dir) {
+  $main.classList.remove('enter-forward', 'enter-back');
+  void $main.offsetWidth;
+  $main.classList.add(dir === 'back' ? 'enter-back' : 'enter-forward');
+  $main.addEventListener('animationend', () => $main.classList.remove('enter-forward', 'enter-back'), { once: true });
 }
 
 /* ---------- 版面工具 ---------- */
 
-function setHeader({ title = '', back = null, menu = null, extra = '' }) {
+function setHeader({ title = '', back = null, backLabel = '返回', menu = null, extra = '' }) {
+  $header.classList.remove('is-condensed');
   $header.innerHTML = `
-    ${back ? `<button class="icon-btn" data-back aria-label="返回">${icons.back}</button>` : '<span class="topbar__brand" aria-hidden="true"><i></i><i></i><i></i></span>'}
-    <div class="topbar__title">${esc(title)}</div>
-    ${extra}
-    ${menu ? `<button class="icon-btn" data-menu aria-label="更多選項">${icons.more}</button>` : ''}`;
+    <div class="topbar__side">
+      ${back ? `<button class="nav-back" type="button" data-back aria-label="返回${esc(backLabel)}">${icons.back}<span>${esc(backLabel)}</span></button>` : ''}
+    </div>
+    <div class="topbar__title" aria-hidden="true">${esc(title)}</div>
+    <div class="topbar__side topbar__side--end">
+      ${extra}
+      ${menu ? `<button class="icon-btn icon-btn--glass" type="button" data-menu aria-label="更多選項">${icons.more}</button>` : ''}
+    </div>`;
   if (back) $header.querySelector('[data-back]').addEventListener('click', back);
   if (menu) $header.querySelector('[data-menu]').addEventListener('click', menu);
+}
+
+function setHeaderTitle(title) {
+  const t = $header.querySelector('.topbar__title');
+  if (t) t.textContent = title;
 }
 
 function setFab(label, onClick) {
   if (!onClick) { $fab.hidden = true; $fab.onclick = null; return; }
   $fab.hidden = false;
+  $fab.classList.remove('is-compact');
   $fab.setAttribute('aria-label', label);
+  $fab.querySelector('.fab__label').textContent = label;
   $fab.onclick = onClick;
+}
+
+// 書架頁頂部的色彩光暈
+function setWash(hex) {
+  $wash.hidden = !hex;
+  if (hex) $wash.style.setProperty('--c', hex);
+}
+
+// 捲動：頂部列變成毛玻璃；往下捲時收合新增按鈕
+let lastScrollY = 0;
+let scrollQueued = false;
+function syncScroll() {
+  const y = Math.max(0, window.scrollY);
+  $header.classList.toggle('is-scrolled', y > 4);
+  if (y < 40) $fab.classList.remove('is-compact');
+  else if (Math.abs(y - lastScrollY) > 8) $fab.classList.toggle('is-compact', y > lastScrollY);
+  if (y < 40 || Math.abs(y - lastScrollY) > 8) lastScrollY = y;
+}
+window.addEventListener('scroll', () => {
+  if (scrollQueued) return;
+  scrollQueued = true;
+  requestAnimationFrame(() => { scrollQueued = false; syncScroll(); });
+}, { passive: true });
+
+// 大標題捲到頂部列下方時，頂部列淡入精簡標題
+let titleObserver = null;
+function watchLargeTitle(target) {
+  titleObserver?.disconnect();
+  titleObserver = null;
+  $header.classList.remove('is-condensed');
+  if (!target || !('IntersectionObserver' in window)) return;
+  titleObserver = new IntersectionObserver(([entry]) => {
+    $header.classList.toggle('is-condensed', !entry.isIntersecting && entry.boundingClientRect.top < $header.offsetHeight);
+  }, { rootMargin: `-${$header.offsetHeight}px 0px 0px 0px` });
+  titleObserver.observe(target);
 }
 
 const urlBag = new Set();
@@ -89,14 +175,16 @@ function revokeAll() {
   urlBag.clear();
 }
 
-function hashColor(id) {
+function hashNum(id) {
   let h = 0;
   for (const c of id) h = (h * 31 + c.charCodeAt(0)) | 0;
-  return COLORS[Math.abs(h) % COLORS.length].hex;
+  return Math.abs(h);
 }
+const hashColor = (id) => COLORS[hashNum(id) % COLORS.length].hex;
 
 const isEmptyBook = (b) => !b.title.trim() && !b.author.trim() && !b.notes.trim() && !b.photoIds.length;
 const bookTitle = (b) => b.title.trim() || '未命名的書';
+const firstChar = (s) => [...s.trim()][0] || '書';
 
 /* ---------- 首頁：書架列表 ---------- */
 
@@ -109,24 +197,27 @@ async function renderHome(token) {
   const byShelf = new Map(shelves.map((s) => [s.id, []]));
   for (const b of books) byShelf.get(b.shelfId)?.push(b);
 
-  setHeader({ title: '閱讀心得圖書館', menu: homeMenu });
+  setHeader({ title: '我的書房', menu: homeMenu });
   setFab('新增書架', addShelf);
+  setWash(colorHex('maple'));
 
   $main.innerHTML = `
-    <section class="hero">
-      <p class="eyebrow">My Reading Library</p>
-      <h1>我的書房</h1>
-      <p class="hero__stats">${shelves.length} 個書架 · ${books.length} 本書</p>
-    </section>
+    <header class="page-header">
+      <p class="eyebrow">閱讀心得圖書館</p>
+      <h1 class="large-title" data-large-title>我的書房</h1>
+      <p class="page-header__meta">${shelves.length} 個書架 · ${books.length} 本書</p>
+    </header>
     ${showIOSTip() ? `
       <aside class="tip">
+        <span class="tip__icon" aria-hidden="true">${icons.share}</span>
         <p><strong>小提醒</strong>資料只存在這台手機的 Safari 裡，若超過 7 天沒開啟，系統可能會清除。建議點「分享 → 加入主畫面」使用，並定期從右上角選單匯出備份。</p>
-        <button class="icon-btn" data-tip-close aria-label="關閉提醒">${icons.close}</button>
+        <button class="icon-btn" type="button" data-tip-close aria-label="關閉提醒">${icons.close}</button>
       </aside>` : ''}
     ${shelves.length ? `
       <label class="search">
         <span class="icon">${icons.search}</span>
-        <input type="search" placeholder="搜尋書名、作者或心得" autocomplete="off" enterkeyhint="search">
+        <input type="search" placeholder="搜尋書名、作者或心得" aria-label="搜尋書名、作者或心得" autocomplete="off" enterkeyhint="search">
+        <button type="button" class="search__clear" data-clear aria-label="清除搜尋" hidden>${icons.close}</button>
       </label>` : ''}
     <div class="home-content"></div>`;
 
@@ -138,10 +229,10 @@ async function renderHome(token) {
 
   const renderShelves = () => {
     if (!shelves.length) {
-      $content.innerHTML = emptyState('還沒有任何書架', '按右下角的 ＋ 建立第一個書架，像資料夾一樣把書分類收好。');
+      $content.innerHTML = emptyState('還沒有任何書架', '點右下角的「新增書架」，像資料夾一樣把書分類收好。');
       return;
     }
-    $content.innerHTML = `<div class="shelf-grid">${shelves.map((s) => shelfCard(s, byShelf.get(s.id))).join('')}</div>`;
+    $content.innerHTML = `<div class="shelf-grid stagger">${shelves.map((s, i) => shelfCard(s, byShelf.get(s.id), i)).join('')}</div>`;
   };
 
   const renderSearch = (q) => {
@@ -152,24 +243,36 @@ async function renderHome(token) {
       .sort((a, b) => b.updatedAt - a.updatedAt);
     $content.innerHTML = hits.length
       ? `<p class="section-label">找到 ${hits.length} 本書</p>
-         <div class="result-list">${hits.map((b) => `
-          <a class="result" href="#/book/${encodeURIComponent(b.id)}">
-            <span class="result__swatch" style="background:${hashColor(b.id)}"></span>
-            <span class="result__body">
-              <strong>${esc(bookTitle(b))}</strong>
-              <small>${esc(shelfName.get(b.shelfId))}${b.author ? ' · ' + esc(b.author) : ''}</small>
-              ${b.notes ? `<span class="result__snippet">${esc(snippet(b.notes, kw))}</span>` : ''}
+         <div class="list">${hits.map((b) => {
+          const bg = hashColor(b.id);
+          return `
+          <a class="row" href="#/book/${encodeURIComponent(b.id)}">
+            <span class="row__thumb" style="--c:${bg};--fg:${textOn(bg)}" aria-hidden="true">${esc(firstChar(bookTitle(b)))}</span>
+            <span class="row__body">
+              <strong>${highlight(bookTitle(b), kw)}</strong>
+              <small>${esc(shelfName.get(b.shelfId))}${b.author ? ' · ' + highlight(b.author, kw) : ''}</small>
+              ${b.notes ? `<span class="row__snippet">${highlight(snippet(b.notes, kw), kw)}</span>` : ''}
             </span>
-          </a>`).join('')}</div>`
+            <span class="row__chev" aria-hidden="true">${icons.chevron}</span>
+          </a>`;
+        }).join('')}</div>`
       : emptyState('找不到相符的書', '換個關鍵字試試看。');
   };
 
   renderShelves();
   const $search = $main.querySelector('.search input');
+  const $clear = $main.querySelector('[data-clear]');
   $search?.addEventListener('input', () => {
     const q = $search.value.trim();
+    $clear.hidden = !$search.value;
     q ? renderSearch(q) : renderShelves();
   });
+  $clear?.addEventListener('click', () => {
+    $search.value = '';
+    $search.dispatchEvent(new Event('input'));
+    $search.focus();
+  });
+  watchLargeTitle($main.querySelector('[data-large-title]'));
   return {};
 }
 
@@ -188,27 +291,44 @@ function snippet(text, kw) {
   return (start > 0 ? '…' : '') + text.slice(start, start + 60).replace(/\s+/g, ' ');
 }
 
-function shelfCard(shelf, books) {
+// 跳脫文字並標示出關鍵字
+function highlight(text, kw) {
+  if (!kw) return esc(text);
+  const lower = text.toLowerCase();
+  let out = '';
+  let i = 0;
+  let j;
+  while ((j = lower.indexOf(kw, i)) !== -1) {
+    out += esc(text.slice(i, j)) + '<mark>' + esc(text.slice(j, j + kw.length)) + '</mark>';
+    i = j + kw.length;
+  }
+  return out + esc(text.slice(i));
+}
+
+// 書架卡片上的書背：與卡片同色調，以透明度區分
+function spine(book, lean) {
+  const h = hashNum(book.id);
+  const o = [0.46, 0.26, 0.6, 0.34, 0.2][h % 5];
+  return `<span class="spine ${lean ? 'is-lean' : ''}" style="--o:${o};--w:${14 + ((h >> 3) % 9)}px;--h:${60 + ((h >> 6) % 38)}%"></span>`;
+}
+
+function shelfCard(shelf, books, i) {
   const hex = colorHex(shelf.color);
-  const spines = books
-    .slice()
-    .sort((a, b) => a.createdAt - b.createdAt)
-    .slice(0, 9)
-    .map((b, i) => `<span style="background:${hashColor(b.id)};height:${58 + ((i * 37) % 36)}%"></span>`)
-    .join('');
+  const list = books.slice().sort((a, b) => a.createdAt - b.createdAt).slice(0, 14);
+  const spines = list.map((b, k) => spine(b, k === list.length - 1 && list.length > 2 && list.length < 14)).join('');
   return `
-    <a class="shelf-card" href="#/shelf/${encodeURIComponent(shelf.id)}" style="--c:${hex};--fg:${textOn(hex)}">
-      <div class="shelf-card__top">
-        <h2>${esc(shelf.name)}</h2>
-        <p>${books.length} 本書</p>
+    <a class="shelf-card pressable ${isLight(hex) ? 'is-light' : ''}" href="#/shelf/${encodeURIComponent(shelf.id)}" style="--c:${hex};--fg:${textOn(hex)};--i:${i}">
+      <div class="shelf-card__head">
+        <h2 class="shelf-card__name">${esc(shelf.name)}</h2>
+        <span class="shelf-card__count">${books.length} 本</span>
       </div>
-      <div class="shelf-card__rack">${spines || '<em>空書架</em>'}</div>
+      <div class="shelf-card__rack" aria-hidden="true">${spines || '<span class="shelf-card__empty">空書架</span>'}</div>
     </a>`;
 }
 
 function emptyState(title, text) {
   return `<div class="empty">
-      <div class="empty__art"><span></span><span></span><span></span></div>
+      <div class="empty__art" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
       <h3>${esc(title)}</h3>
       <p>${esc(text)}</p>
     </div>`;
@@ -225,18 +345,26 @@ async function homeMenu() {
 
 function shelfForm(initial = {}) {
   const current = initial.color || COLORS[(Math.random() * 6) | 0].id;
+  const hex = colorHex(current);
   return openSheet({
     title: initial.name ? '編輯書架' : '新增書架',
+    className: 'sheet--form',
     html: `
+      <div class="shelf-preview" aria-hidden="true" style="--c:${hex};--fg:${textOn(hex)}">
+        <span class="shelf-preview__name ${initial.name ? '' : 'is-placeholder'}">${esc(initial.name || '書架名稱')}</span>
+        <span class="shelf-preview__rack"><i></i><i></i><i></i></span>
+      </div>
       <label class="field">
         <span>書架名稱</span>
         <input type="text" name="name" maxlength="40" placeholder="例如：文學小說、商業理財" value="${esc(initial.name || '')}" enterkeyhint="done">
       </label>
       <div class="field">
         <span>顏色</span>
-        <div class="swatches" role="radiogroup">${COLORS.map((c) => `
+        <div class="swatches" role="radiogroup" aria-label="顏色">${COLORS.map((c) => `
           <button type="button" role="radio" class="swatch ${c.id === current ? 'is-on' : ''}" data-color="${c.id}"
-            style="--c:${c.hex}" aria-label="${c.name}" aria-checked="${c.id === current}"></button>`).join('')}
+            style="--c:${c.hex};--fg:${textOn(c.hex)}" aria-checked="${c.id === current}">
+            <span class="swatch__dot">${icons.check}</span>${c.name}
+          </button>`).join('')}
         </div>
       </div>`,
     actions: [
@@ -247,21 +375,38 @@ function shelfForm(initial = {}) {
         getValue: ({ root }) => {
           const input = root.querySelector('[name=name]');
           const name = input.value.trim();
-          if (!name) { input.focus(); input.classList.add('is-error'); return false; }
+          if (!name) {
+            input.classList.remove('is-error');
+            void input.offsetWidth;
+            input.focus();
+            input.classList.add('is-error');
+            return false;
+          }
           return { name, color: root.querySelector('.swatch.is-on').dataset.color };
         },
       },
     ],
     onMount: ({ root }) => {
       const input = root.querySelector('[name=name]');
+      const preview = root.querySelector('.shelf-preview');
+      const previewName = root.querySelector('.shelf-preview__name');
       setTimeout(() => input.focus(), 250);
+      input.addEventListener('input', () => {
+        const v = input.value.trim();
+        previewName.textContent = v || '書架名稱';
+        previewName.classList.toggle('is-placeholder', !v);
+        if (v) input.classList.remove('is-error');
+      });
       input.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') root.querySelector('.sheet__actions .btn--wood').click();
+        if (e.key === 'Enter') { e.preventDefault(); root.querySelector('.sheet__actions .btn--wood').click(); }
       });
       root.querySelectorAll('.swatch').forEach((sw) => sw.addEventListener('click', () => {
         root.querySelectorAll('.swatch').forEach((x) => { x.classList.remove('is-on'); x.setAttribute('aria-checked', 'false'); });
         sw.classList.add('is-on');
         sw.setAttribute('aria-checked', 'true');
+        const c = colorHex(sw.dataset.color);
+        preview.style.setProperty('--c', c);
+        preview.style.setProperty('--fg', textOn(c));
       }));
     },
   });
@@ -292,28 +437,37 @@ async function renderShelf(shelfId, token) {
   books.sort((a, b) => b.updatedAt - a.updatedAt);
   const hex = colorHex(shelf.color);
 
-  setHeader({ title: shelf.name, back: () => goUp('/'), menu: () => shelfMenu(shelf, books.length) });
-  setFab('新增一本書', () => addBook(shelf.id));
+  setHeader({ title: shelf.name, back: () => goUp('/'), backLabel: '書房', menu: () => shelfMenu(shelf, books.length) });
+  setFab('新增書本', () => addBook(shelf.id));
+  setWash(hex);
 
   $main.innerHTML = `
-    <section class="page-head" style="--c:${hex};--fg:${textOn(hex)}">
-      <p class="eyebrow">書架</p>
-      <h1>${esc(shelf.name)}</h1>
-      <p>${books.length} 本書</p>
-    </section>
-    ${books.length ? `<div class="book-grid">${books.map((b) => {
-      const cover = covers.get(b.photoIds[0]);
+    <header class="page-header">
+      <p class="eyebrow"><span class="eyebrow__dot" style="--c:${hex}"></span>書架</p>
+      <h1 class="large-title" data-large-title>${esc(shelf.name)}</h1>
+      <p class="page-header__meta">${books.length} 本書${books.length ? ` · 最近更新 ${formatDate(books[0].updatedAt)}` : ''}</p>
+    </header>
+    ${books.length ? `<div class="book-grid stagger">${books.map((b, i) => {
+      const blob = photoBlob(covers.get(b.photoIds[0]), 'thumb');
       const bg = hashColor(b.id);
       return `
-        <a class="book-card" href="#/book/${encodeURIComponent(b.id)}">
-          <div class="book-card__cover" style="--c:${bg};--fg:${textOn(bg)}">
-            ${photoBlob(cover, 'thumb') ? `<img src="${objectURL(photoBlob(cover, 'thumb'))}" alt="" loading="lazy">` : `<span class="book-card__ph">${esc(bookTitle(b))}</span>`}
+        <a class="book-card" href="#/book/${encodeURIComponent(b.id)}" style="--i:${i}">
+          <div class="cover" style="--c:${bg};--fg:${textOn(bg)}">
+            ${blob
+              ? `<img src="${objectURL(blob)}" alt="" loading="lazy">`
+              : `<span class="cover__ph">
+                  <span class="cover__title">${esc(bookTitle(b))}</span>
+                  <span class="cover__rule"></span>
+                  ${b.author ? `<span class="cover__author">${esc(b.author)}</span>` : ''}
+                </span>`}
+            ${b.photoIds.length > 1 ? `<span class="cover__badge">${icons.image}${b.photoIds.length}</span>` : ''}
           </div>
           <div class="book-card__title">${esc(bookTitle(b))}</div>
-          <div class="book-card__meta">${b.author ? esc(b.author) + ' · ' : ''}${formatDate(b.updatedAt)}${b.photoIds.length ? ` · ${b.photoIds.length} 張照片` : ''}</div>
+          <div class="book-card__meta">${b.author ? esc(b.author) + ' · ' : ''}${formatDate(b.updatedAt)}</div>
         </a>`;
     }).join('')}</div>`
-    : emptyState('書架還是空的', '按右下角的 ＋ 放進第一本書，拍下書的封面或內頁，寫下你的心得。')}`;
+    : emptyState('書架還是空的', '點右下角的「新增書本」放進第一本書，拍下書的封面或內頁，寫下你的心得。')}`;
+  watchLargeTitle($main.querySelector('[data-large-title]'));
   return {};
 }
 
@@ -365,39 +519,43 @@ async function renderBook(bookId, token) {
   if (wasNew) { delete book.isNew; await db.put('books', book); }
 
   setHeader({
-    title: shelf ? shelf.name : '',
+    title: bookTitle(book),
     back: () => goUp(parentPath),
+    backLabel: shelf ? shelf.name : '書架',
     menu: () => bookMenu(),
     extra: '<span class="save-state" aria-live="polite"></span>',
   });
   setFab(null);
+  setWash(null);
 
   $main.innerHTML = `
     <article class="book">
-      <input class="book__title" name="title" placeholder="書名" maxlength="120" value="${esc(book.title)}" autocomplete="off" enterkeyhint="next">
-      <input class="book__author" name="author" placeholder="作者（選填）" maxlength="80" value="${esc(book.author)}" autocomplete="off" enterkeyhint="next">
+      <header class="book__head">
+        <input class="book__title" name="title" placeholder="書名" aria-label="書名" maxlength="120" value="${esc(book.title)}" autocomplete="off" enterkeyhint="next" data-large-title>
+        <input class="book__author" name="author" placeholder="作者（選填）" aria-label="作者" maxlength="80" value="${esc(book.author)}" autocomplete="off" enterkeyhint="next">
+      </header>
 
-      <section class="block">
-        <header class="block__head">
+      <section class="section">
+        <header class="section__head">
           <h2>照片記錄</h2>
-          <span class="block__count" data-photo-count></span>
+          <span class="section__count" data-photo-count></span>
         </header>
-        <div class="photo-grid" data-photos></div>
+        <div class="photo-strip" data-photos></div>
         <div class="photo-actions">
           <label class="btn btn--wood">
             <span class="icon">${icons.camera}</span>拍照
-            <input type="file" accept="image/*" capture="environment" data-file hidden>
+            <input type="file" accept="image/*" capture="environment" data-file class="sr-only">
           </label>
-          <label class="btn btn--light">
+          <label class="btn btn--tinted">
             <span class="icon">${icons.image}</span>上傳照片
-            <input type="file" accept="image/*" multiple data-file hidden>
+            <input type="file" accept="image/*" multiple data-file class="sr-only">
           </label>
         </div>
       </section>
 
-      <section class="block">
-        <header class="block__head"><h2>閱讀心得</h2><span class="block__count" data-char-count></span></header>
-        <textarea class="notes" name="notes" placeholder="寫下你的閱讀心得、喜歡的句子、想記住的觀點…">${esc(book.notes)}</textarea>
+      <section class="section section--notes">
+        <header class="section__head"><h2>閱讀心得</h2><span class="section__count" data-char-count></span></header>
+        <textarea class="notes" name="notes" aria-label="閱讀心得" placeholder="寫下你的閱讀心得、喜歡的句子、想記住的觀點…">${esc(book.notes)}</textarea>
       </section>
 
       <p class="book__dates" data-dates></p>
@@ -436,7 +594,7 @@ async function renderBook(bookId, token) {
     saveTimer = setTimeout(save, 600);
   };
 
-  $title.addEventListener('input', () => { book.title = $title.value; scheduleSave(); });
+  $title.addEventListener('input', () => { book.title = $title.value; setHeaderTitle(bookTitle(book)); scheduleSave(); });
   $author.addEventListener('input', () => { book.author = $author.value; scheduleSave(); });
   $notes.addEventListener('input', () => { book.notes = $notes.value; autosize($notes); scheduleSave(); });
   $title.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $author.focus(); } });
@@ -446,16 +604,18 @@ async function renderBook(bookId, token) {
   window.addEventListener('pagehide', save);
 
   /* 照片 */
+  let shownCount = 0; // 已顯示過的照片數，只有新加入的照片播放進場動畫
   const renderPhotos = (pending = 0) => {
     revokeAll();
     $photos.innerHTML = photos.map((p, i) => {
       const blob = photoBlob(p, 'thumb');
       return `
-      <button type="button" class="photo ${blob ? '' : 'is-broken'}" data-i="${i}" aria-label="查看第 ${i + 1} 張照片">
+      <button type="button" class="photo ${blob ? '' : 'is-broken'} ${i >= shownCount ? 'is-new' : ''}" data-i="${i}" aria-label="查看第 ${i + 1} 張照片">
         ${blob ? `<img src="${objectURL(blob)}" alt="">` : '<span class="photo__broken">無法讀取<br>請重新上傳</span>'}
-        ${i === 0 && blob ? '<span class="photo__badge">封面</span>' : ''}
+        ${i === 0 && blob ? `<span class="photo__badge">${icons.cover}封面</span>` : ''}
       </button>`;
-    }).join('') + '<div class="photo is-loading"><span></span></div>'.repeat(pending);
+    }).join('') + '<div class="photo is-loading" aria-label="處理中"><span></span></div>'.repeat(pending);
+    shownCount = photos.length;
     $photos.hidden = !photos.length && !pending;
     $main.querySelector('[data-photo-count]').textContent = photos.length ? `${photos.length} 張` : '';
     $photos.querySelectorAll('[data-i]').forEach((b) =>
@@ -467,6 +627,8 @@ async function renderBook(bookId, token) {
     if (!files.length) return;
     let remaining = files.length;
     renderPhotos(remaining);
+    // 捲到膠卷最後，讓使用者看到處理進度
+    $photos.scrollTo({ left: $photos.scrollWidth, behavior: reduceMotion.matches ? 'auto' : 'smooth' });
     // iOS 的 File 指向暫存檔，下次選檔就會被刪除：先把所有位元組複製到記憶體再處理
     const sources = await readFiles(files);
     input.value = '';
@@ -505,6 +667,7 @@ async function renderBook(bookId, token) {
         book.updatedAt = Date.now();
         await db.commit({ puts: [['books', book]] });
         renderPhotos();
+        $photos.scrollTo({ left: 0 });
         toast('已設為封面');
         return 0;
       },
@@ -529,7 +692,7 @@ async function renderBook(bookId, token) {
     if (key === 'move') {
       const shelves = (await db.getAll('shelves')).filter((s) => s.id !== book.shelfId).sort((a, b) => a.createdAt - b.createdAt);
       if (!shelves.length) { toast('目前沒有其他書架'); return; }
-      const target = await menuSheet(shelves.map((s) => ({ key: s.id, label: s.name, icon: 'book' })), '移動到…');
+      const target = await menuSheet(shelves.map((s) => ({ key: s.id, label: s.name, color: colorHex(s.color) })), '移動到…');
       if (!target) return;
       book.shelfId = target;
       book.updatedAt = Date.now();
@@ -551,6 +714,7 @@ async function renderBook(bookId, token) {
   renderPhotos();
   updateDates();
   autosize($notes);
+  watchLargeTitle($title);
   if (wasNew) setTimeout(() => $title.focus(), 50);
 
   return {
@@ -568,7 +732,7 @@ async function renderBook(bookId, token) {
 function autosize(ta) {
   if (CSS.supports?.('field-sizing', 'content')) return;
   ta.style.height = 'auto';
-  ta.style.height = Math.max(ta.scrollHeight, 200) + 'px';
+  ta.style.height = Math.max(ta.scrollHeight, 240) + 'px';
 }
 
 /* ---------- 全螢幕照片檢視 ---------- */
@@ -580,28 +744,29 @@ function photoViewer({ photos, start, onSetCover, onDelete }) {
     const root = el(`
       <div class="viewer" role="dialog" aria-modal="true" aria-label="照片檢視">
         <div class="viewer__bar">
-          <button class="icon-btn" data-close aria-label="關閉">${icons.close}</button>
+          <button class="icon-btn" type="button" data-close aria-label="關閉">${icons.close}</button>
           <span class="viewer__count"></span>
           <span></span>
         </div>
         <div class="viewer__stage">
-          <button class="viewer__nav is-prev" data-prev aria-label="上一張">${icons.left}</button>
+          <button class="viewer__nav is-prev" type="button" data-prev aria-label="上一張">${icons.left}</button>
           <img alt="">
           <p class="viewer__broken" hidden>這張照片無法讀取，請刪除後重新上傳。</p>
-          <button class="viewer__nav is-next" data-next aria-label="下一張">${icons.right}</button>
+          <button class="viewer__nav is-next" type="button" data-next aria-label="下一張">${icons.right}</button>
         </div>
         <div class="viewer__tools">
-          <button class="btn btn--ghost" data-cover><span class="icon">${icons.cover}</span>設為封面</button>
-          <button class="btn btn--ghost is-danger" data-delete><span class="icon">${icons.trash}</span>刪除</button>
+          <button class="btn btn--ghost" type="button" data-cover><span class="icon">${icons.cover}</span>設為封面</button>
+          <button class="btn btn--ghost is-danger" type="button" data-delete><span class="icon">${icons.trash}</span>刪除</button>
         </div>
       </div>`);
     document.body.appendChild(root);
     document.body.classList.add('has-sheet');
-    requestAnimationFrame(() => root.classList.add('is-open'));
+    requestAnimationFrame(() => requestAnimationFrame(() => root.classList.add('is-open')));
     const $img = root.querySelector('img');
     const $broken = root.querySelector('.viewer__broken');
 
-    const show = () => {
+    // dir：1 = 下一張、-1 = 上一張，用來決定滑入方向
+    const show = (dir = 0) => {
       if (!photos.length) return close();
       index = Math.max(0, Math.min(index, photos.length - 1));
       if (url) URL.revokeObjectURL(url);
@@ -611,12 +776,17 @@ function photoViewer({ photos, start, onSetCover, onDelete }) {
       $broken.hidden = !!url;
       if (url) $img.src = url;
       else $img.removeAttribute('src');
+      $img.classList.remove('from-next', 'from-prev');
+      if (dir && url && !reduceMotion.matches) {
+        void $img.offsetWidth;
+        $img.classList.add(dir > 0 ? 'from-next' : 'from-prev');
+      }
       root.querySelector('.viewer__count').textContent = `${index + 1} / ${photos.length}`;
       root.querySelector('[data-prev]').hidden = index === 0;
       root.querySelector('[data-next]').hidden = index === photos.length - 1;
       root.querySelector('[data-cover]').disabled = index === 0 || !url;
     };
-    const step = (d) => { const n = index + d; if (n >= 0 && n < photos.length) { index = n; show(); } };
+    const step = (d) => { const n = index + d; if (n >= 0 && n < photos.length) { index = n; show(d); } };
     const onKey = (e) => {
       if (document.querySelector('.sheet-backdrop')) return;
       if (e.key === 'Escape') close();
@@ -630,7 +800,7 @@ function photoViewer({ photos, start, onSetCover, onDelete }) {
         root.remove();
         if (url) URL.revokeObjectURL(url);
         if (!document.querySelector('.sheet-backdrop')) document.body.classList.remove('has-sheet');
-      }, 200);
+      }, 220);
       resolve();
     };
 
@@ -659,6 +829,7 @@ function photoViewer({ photos, start, onSetCover, onDelete }) {
     });
 
     show();
+    root.querySelector('[data-close]').focus({ preventScroll: true });
   });
 }
 
