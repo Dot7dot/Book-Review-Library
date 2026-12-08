@@ -7,7 +7,7 @@
 //
 // 照片一律以 ArrayBuffer 儲存，不存 File / Blob 參照：
 // iOS Safari 的 File / Blob 可能指向會被系統刪除的暫存檔，存成參照之後就讀不到了。
-import { toArrayBuffer } from './image.js?v=3';
+import { toArrayBuffer } from './image.js?v=4';
 
 const DB_NAME = 'reading-library';
 const DB_VERSION = 2;

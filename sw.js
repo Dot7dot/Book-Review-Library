@@ -1,14 +1,14 @@
 // 離線支援：網路優先（每次向伺服器確認是否有新版），離線時改用快取
 // 更新程式時：調高 CACHE 版本，並同步更新 index.html 與 js/*.js 中的 ?v= 版本號
-const CACHE = 'reading-library-v3';
+const CACHE = 'reading-library-v4';
 const ASSETS = [
   './',
   './index.html',
-  './css/style.css?v=3',
-  './js/app.js?v=3',
-  './js/db.js?v=3',
-  './js/ui.js?v=3',
-  './js/image.js?v=3',
+  './css/style.css?v=4',
+  './js/app.js?v=4',
+  './js/db.js?v=4',
+  './js/ui.js?v=4',
+  './js/image.js?v=4',
   './manifest.webmanifest',
   './icons/icon.svg',
   './icons/icon-192.png',
