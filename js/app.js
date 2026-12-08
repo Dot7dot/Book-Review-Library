@@ -1,9 +1,9 @@
-import * as db from './db.js?v=3';
-import { readFiles, processImage, photoBlob, bufferToDataURL, dataURLToBuffer } from './image.js?v=3';
+import * as db from './db.js?v=4';
+import { readFiles, processImage, photoBlob, bufferToDataURL, dataURLToBuffer } from './image.js?v=4';
 import {
   icons, esc, el, COLORS, colorHex, textOn, isLight,
   openSheet, confirmSheet, menuSheet, toast, formatDate, formatDateTime,
-} from './ui.js?v=3';
+} from './ui.js?v=4';
 
 const $header = document.getElementById('topbar');
 const $main = document.getElementById('main');
@@ -81,6 +81,8 @@ async function router() {
     root.dataset.nav = dir;
     const vt = document.startViewTransition(update);
     activeTransition = vt;
+    // 快速連續換頁時，前一個轉場會被略過，ready 會 reject：忽略即可
+    vt.ready.catch(() => {});
     vt.finished.catch(() => {}).finally(() => {
       if (activeTransition === vt) { activeTransition = null; delete root.dataset.nav; }
     });
@@ -104,7 +106,7 @@ function setHeader({ title = '', back = null, backLabel = '返回', menu = null,
   $header.classList.remove('is-condensed');
   $header.innerHTML = `
     <div class="topbar__side">
-      ${back ? `<button class="nav-back" type="button" data-back aria-label="返回${esc(backLabel)}">${icons.back}<span>${esc(backLabel)}</span></button>` : ''}
+      ${back ? `<button class="nav-back liquid" type="button" data-back aria-label="返回${esc(backLabel)}">${icons.back}<span>${esc(backLabel)}</span></button>` : ''}
     </div>
     <div class="topbar__title" aria-hidden="true">${esc(title)}</div>
     <div class="topbar__side topbar__side--end">
@@ -318,6 +320,8 @@ function shelfCard(shelf, books, i) {
   const spines = list.map((b, k) => spine(b, k === list.length - 1 && list.length > 2 && list.length < 14)).join('');
   return `
     <a class="shelf-card pressable ${isLight(hex) ? 'is-light' : ''}" href="#/shelf/${encodeURIComponent(shelf.id)}" style="--c:${hex};--fg:${textOn(hex)};--i:${i}">
+      <span class="frame" aria-hidden="true"></span>
+      <span class="shelf-card__tag" aria-hidden="true">Shelf · ${String(i + 1).padStart(2, '0')}</span>
       <div class="shelf-card__head">
         <h2 class="shelf-card__name">${esc(shelf.name)}</h2>
         <span class="shelf-card__count">${books.length} 本</span>
